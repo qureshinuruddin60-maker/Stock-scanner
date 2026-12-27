@@ -1,10 +1,10 @@
 """
-NSE Daily Bullish Order Block Scanner (Combined SMC + Impulse OB)
------------------------------------------------------------------
-Detects BOTH:
-  1. SMC Swing-Break Bullish Order Blocks (BOS / CHoCH, LuxAlgo-style)
-  2. Clean Impulse Bullish Order Blocks (last bearish candle before rally)
-Shows clean mobile cards sorted by newest Touch Date FIRST on top.
+NSE Daily STRICT LuxAlgo SMC Bullish Order Block Scanner
+--------------------------------------------------------
+- Only REAL unmitigated SMC Swing-Break (BOS / CHoCH) Bullish Order Blocks.
+- Requires >= +5% rally above OB high BEFORE returning down into the zone.
+- Strictly rejects broken-down stocks trading below OB low.
+- Clean mobile cards sorted by newest Touch Date FIRST.
 """
 
 from __future__ import annotations
@@ -84,25 +84,16 @@ def calculate_rsi(close: pd.Series, period: int = 14) -> pd.Series:
     return rsi.fillna(100.0).where(avg_loss != 0, 100.0)
 
 
-def calculate_atr(df: pd.DataFrame, period: int = 14) -> pd.Series:
-    high_low = df["High"] - df["Low"]
-    high_prev_close = (df["High"] - df["Close"].shift(1)).abs()
-    low_prev_close = (df["Low"] - df["Close"].shift(1)).abs()
-    tr = pd.concat([high_low, high_prev_close, low_prev_close], axis=1).max(axis=1)
-    return tr.ewm(alpha=1.0 / period, min_periods=period, adjust=False).mean()
-
-
 def find_bullish_order_blocks(
     df: pd.DataFrame,
-    pivot_len: int = 3,
+    pivot_len: int = 4,
     lookback_days: int = 120,
     impulse_atr_mult: float = 1.2,
 ) -> List[Dict]:
-    if len(df) < 30:
+    if len(df) < max(pivot_len * 2 + 10, 40):
         return []
 
-    work = df.tail(max(lookback_days + 30, 90)).copy().reset_index()
-    work["ATR"] = calculate_atr(work, period=14)
+    work = df.tail(max(lookback_days + 40, 120)).copy().reset_index()
     date_col = work.columns[0]
     n = len(work)
 
@@ -110,73 +101,54 @@ def find_bullish_order_blocks(
     highs = work["High"].to_numpy(dtype=float)
     lows = work["Low"].to_numpy(dtype=float)
     closes = work["Close"].to_numpy(dtype=float)
-    atrs = work["ATR"].to_numpy(dtype=float)
+
+    swing_highs: List[Tuple[int, float]] = []
+    for i in range(pivot_len, n - pivot_len):
+        window = highs[i - pivot_len : i + pivot_len + 1]
+        if highs[i] == np.max(window):
+            swing_highs.append((i, float(highs[i])))
 
     found: Dict[int, Dict] = {}
-
-    start_idx = max(14, n - lookback_days)
-    for i in range(start_idx, n - 3):
-        if np.isnan(atrs[i]) or atrs[i] <= 0:
+    for sh_idx, sh_price in swing_highs:
+        break_idx = None
+        for j in range(sh_idx + 1, n - 2):
+            if closes[j] > sh_price:
+                break_idx = j
+                break
+        if break_idx is None or break_idx <= sh_idx:
             continue
-        if closes[i] < opens[i]:
-            max_high_3 = float(np.max(highs[i + 1 : i + 4]))
-            max_close_3 = float(np.max(closes[i + 1 : i + 4]))
-            if (max_high_3 - lows[i]) >= impulse_atr_mult * atrs[i] and max_close_3 > highs[i]:
-                min_close_after = float(np.min(closes[i + 3 :]))
-                if min_close_after >= lows[i] * 0.985:
-                    ob_date = pd.to_datetime(work.loc[i, date_col]).strftime("%Y-%m-%d")
-                    found[i] = {
-                        "ob_low": round(float(lows[i]), 2),
-                        "ob_high": round(float(highs[i]), 2),
-                        "ob_date": ob_date,
-                        "source": "Impulse OB",
-                    }
 
-    if n >= pivot_len * 2 + 10:
-        swing_highs: List[Tuple[int, float]] = []
-        for i in range(pivot_len, n - pivot_len):
-            window = highs[i - pivot_len : i + pivot_len + 1]
-            if highs[i] == np.max(window):
-                swing_highs.append((i, float(highs[i])))
-
-        for sh_idx, sh_price in swing_highs:
-            break_idx = None
-            for j in range(sh_idx + 1, n - 1):
-                if closes[j] > sh_price:
-                    break_idx = j
+        ob_idx = sh_idx + int(np.argmin(lows[sh_idx:break_idx]))
+        if opens[ob_idx] < closes[ob_idx]:
+            for k in range(ob_idx - 1, max(sh_idx - 1, ob_idx - 4), -1):
+                if closes[k] < opens[k] and lows[k] <= lows[ob_idx] * 1.015:
+                    ob_idx = k
                     break
-            if break_idx is None or break_idx <= sh_idx:
-                continue
 
-            ob_idx = sh_idx + int(np.argmin(lows[sh_idx:break_idx]))
-            if opens[ob_idx] < closes[ob_idx]:
-                for k in range(ob_idx - 1, max(sh_idx - 1, ob_idx - 4), -1):
-                    if closes[k] < opens[k] and lows[k] <= lows[ob_idx] * 1.02:
-                        ob_idx = k
-                        break
+        ob_low = float(lows[ob_idx])
+        ob_high = float(highs[ob_idx])
+        if ob_low <= 0 or (ob_high - ob_low) / ob_low > 0.10:
+            continue
 
-            ob_low = float(lows[ob_idx])
-            ob_high = float(highs[ob_idx])
-            if ob_low <= 0 or (ob_high - ob_low) / ob_low > 0.15:
-                continue
+        if float(np.max(highs[break_idx:])) < ob_high * 1.05:
+            continue
 
-            if break_idx + 1 < n and float(np.min(closes[break_idx + 1 :])) < ob_low * 0.985:
-                continue
+        if break_idx + 1 < n and float(np.min(closes[break_idx + 1 :])) < ob_low:
+            continue
 
-            if ob_idx not in found:
-                ob_date = pd.to_datetime(work.loc[ob_idx, date_col]).strftime("%Y-%m-%d")
-                found[ob_idx] = {
-                    "ob_low": round(ob_low, 2),
-                    "ob_high": round(ob_high, 2),
-                    "ob_date": ob_date,
-                    "source": "SMC BOS OB",
-                }
+        ob_date = pd.to_datetime(work.loc[ob_idx, date_col]).strftime("%Y-%m-%d")
+        found[ob_idx] = {
+            "ob_low": round(ob_low, 2),
+            "ob_high": round(ob_high, 2),
+            "ob_date": ob_date,
+            "source": "SMC BOS OB",
+        }
 
-    return [found[k] for k in sorted(found.keys())]
+    return [found[k] for k in sorted(found.keys())][-3:]
 
 
 def check_latest_pullback_touch(
-    df: pd.DataFrame, ob: Dict, proximity_pct: float, recent_touch_days: int = 5
+    df: pd.DataFrame, ob: Dict, proximity_pct: float, recent_touch_days: int = 3
 ) -> Optional[Dict]:
     tail = df.tail(recent_touch_days + 2).copy().reset_index()
     date_col = tail.columns[0]
@@ -186,27 +158,18 @@ def check_latest_pullback_touch(
     latest = tail.iloc[-1]
     ltp = float(latest["Close"])
     latest_low = float(latest["Low"])
-    latest_high = float(latest["High"])
     latest_date = pd.to_datetime(latest[date_col]).strftime("%Y-%m-%d")
 
-    if latest_low <= ob_high and latest_high >= ob_low and ltp >= ob_low * 0.985:
+    if ltp < ob_low:
+        return None
+
+    if (ob_low <= ltp <= ob_high) or (latest_low <= ob_high and ltp >= ob_low and ltp <= ob_high * 1.01):
         return {"status": "TOUCHING OB", "touch_date": latest_date, "dist_pct": 0.0}
 
     if ltp > ob_high:
         dist_pct = ((ltp - ob_high) / ob_high) * 100.0
         if dist_pct <= proximity_pct:
             return {"status": "APPROACHING OB", "touch_date": latest_date, "dist_pct": round(dist_pct, 2)}
-
-    if recent_touch_days > 1:
-        for idx in range(len(tail) - 2, max(-1, len(tail) - 1 - recent_touch_days), -1):
-            row = tail.iloc[idx]
-            r_low = float(row["Low"])
-            r_high = float(row["High"])
-            if r_low <= ob_high and r_high >= ob_low and ltp >= ob_low * 0.985:
-                t_date = pd.to_datetime(row[date_col]).strftime("%Y-%m-%d")
-                dist = max(0.0, ((ltp - ob_high) / ob_high) * 100.0)
-                if dist <= max(proximity_pct, 3.0):
-                    return {"status": "RECENT OB TOUCH", "touch_date": t_date, "dist_pct": round(dist, 2)}
 
     return None
 
@@ -272,7 +235,7 @@ def run_scan(
 ) -> Tuple[pd.DataFrame, Dict[str, int]]:
     chunk_size = 100
     chunks = [symbols[i : i + chunk_size] for i in range(0, len(symbols), chunk_size)]
-    progress_bar = st.progress(0, text="Scanning Daily charts for Bullish Order Blocks...")
+    progress_bar = st.progress(0, text="Scanning Daily charts for Strict SMC Bullish OBs...")
 
     stats = {"loaded": len(symbols), "with_data": 0, "with_obs": 0}
     candidates: List[Dict] = []
@@ -485,7 +448,7 @@ st.set_page_config(
 
 st.title("📈 Daily Bullish OB Scanner (SMC)")
 st.caption(
-    "Combined SMC + Impulse Daily Bullish Order Blocks • "
+    "STRICT LuxAlgo SMC Bullish Order Blocks (BOS / CHoCH, +5% rally) • "
     "Newest Touch Date FIRST • MCap ≥ ₹1,000 Cr • Pure OB Mode"
 )
 
@@ -502,11 +465,11 @@ with st.sidebar:
     st.header("OB & RSI Filters")
     min_mcap_cr = st.number_input("Min Market Cap (₹ Cr)", value=1000, min_value=100, step=100)
     rsi_min, rsi_max = st.slider("Daily RSI (14) Filter (0-100 = All OBs)", 0.0, 100.0, (0.0, 100.0), step=1.0)
-    proximity_pct = st.slider("Early Alert Buffer (% above OB)", 0.1, 5.0, 2.0, step=0.1)
-    impulse_atr_mult = st.slider("Impulse OB Strength (× ATR)", 0.8, 3.0, 1.2, step=0.1)
-    pivot_len = st.slider("SMC Pivot Strength (3 = Internal OB)", 2, 10, 3, step=1)
+    proximity_pct = st.slider("Early Alert Buffer (% above OB)", 0.1, 5.0, 1.0, step=0.1)
+    impulse_atr_mult = st.slider("Unused (SMC Only)", 0.8, 3.0, 1.2, step=0.1)
+    pivot_len = st.slider("SMC Pivot Strength (4 = Clean LuxAlgo OB)", 2, 10, 4, step=1)
     lookback_days = st.slider("OB Lookback (Trading Days)", 40, 150, 120, step=10)
-    recent_touch_days = st.slider("Show Touches Within Last N Days", 1, 7, 5, step=1)
+    recent_touch_days = st.slider("Show Touches Within Last N Days", 1, 7, 3, step=1)
 
     st.divider()
     st.header("Auto-Refresh & Alert")
@@ -565,8 +528,8 @@ st.caption(
 
 if result_df.empty:
     st.info(
-        "Abhi koi stock is Bullish OB criteria se match nahi hua. "
-        "Agar 'With Price Data' 0 dikh raha hai to Yahoo Finance temporarily busy hai—1 min baad Refresh dabayein."
+        "Abhi koi stock is STRICT Bullish OB criteria se match nahi hua. "
+        "Sidebar me Pivot Strength (3) ya Buffer (2%) karke check karein."
     )
 else:
     touching_count = int((result_df["Status"] == "TOUCHING OB").sum())
