@@ -1,16 +1,8 @@
 """
-NSE Daily LuxAlgo-Style Bullish Order Block + RSI Scanner
----------------------------------------------------------
-Matches Smart Money Concepts (SMC) Daily Bullish Order Blocks:
-  1. Finds swing high break (BOS / CHoCH) -> marks the lowest/last bearish
-     candle of the leg as an unmitigated Bullish Order Block (blue zone).
-  2. Checks when price falls back DOWN into (or touches) that OB zone.
-  3. Shows newest Touch Date FIRST (today/latest on top) in clean mobile cards.
-  4. Auto-refreshes every 15 minutes with sound alert & TradingView buttons.
-
-Run locally:
-    pip install streamlit yfinance pandas numpy
-    streamlit run ob_rsi_scanner.py
+NSE Daily LuxAlgo-Style Bullish Order Block Scanner (Pure OB Mode)
+------------------------------------------------------------------
+Any stock (MCap >= ₹1,000 Cr) touching an unmitigated Daily Bullish OB
+(Internal & Swing BOS / CHoCH) shows up immediately, newest Touch Date first.
 """
 
 from __future__ import annotations
@@ -49,6 +41,7 @@ FALLBACK_NSE_SYMBOLS: List[str] = [
     "BHEL", "SAIL", "NMDC", "HINDPETRO", "TATAPOWER", "JINDALSTEL", "ADANIPOWER",
     "ADANIGREEN", "POLYCAB", "DIXON", "PERSISTENT", "COFORGE", "LTIM", "MPHASIS",
     "TATACHEM", "VOLTAS", "MUTHOOTFIN", "BAJAJHLDNG", "AMBUJACEM", "ACC", "SRF",
+    "KANSAINER", "SURYAROSNI", "THYROCARE", "SASKEN",
 ]
 
 
@@ -91,7 +84,7 @@ def calculate_rsi(close: pd.Series, period: int = 14) -> pd.Series:
 
 def find_smc_bullish_order_blocks(
     df: pd.DataFrame,
-    pivot_len: int = 5,
+    pivot_len: int = 3,
     lookback_days: int = 120,
 ) -> List[Dict]:
     if len(df) < max(pivot_len * 2 + 10, 40):
@@ -147,7 +140,7 @@ def find_smc_bullish_order_blocks(
 
         if break_idx + 1 < n:
             min_close_after = float(np.min(closes[break_idx + 1 :]))
-            if min_close_after < ob_low * 0.995:
+            if min_close_after < ob_low * 0.99:
                 continue
 
         max_high_after = float(np.max(highs[break_idx:]))
@@ -466,8 +459,8 @@ st.set_page_config(
 
 st.title("📈 Daily Bullish OB Scanner (SMC)")
 st.caption(
-    "LuxAlgo-style Daily Bullish Order Blocks (BOS / CHoCH) • "
-    "Newest Touch Date FIRST on top • MCap ≥ ₹1,000 Cr • RSI 20–50"
+    "LuxAlgo-style Daily Bullish Order Blocks (Internal & Swing BOS / CHoCH) • "
+    "Newest Touch Date FIRST • MCap ≥ ₹1,000 Cr • ANY stock touching OB"
 )
 
 if "seen_alerts" not in st.session_state:
@@ -482,9 +475,9 @@ with st.sidebar:
     st.divider()
     st.header("OB & RSI Filters")
     min_mcap_cr = st.number_input("Min Market Cap (₹ Cr)", value=1000, min_value=100, step=100)
-    rsi_min, rsi_max = st.slider("Daily RSI (14) Range", 10.0, 90.0, (20.0, 50.0), step=1.0)
+    rsi_min, rsi_max = st.slider("Daily RSI (14) Filter (0-100 = All OBs)", 0.0, 100.0, (0.0, 100.0), step=1.0)
     proximity_pct = st.slider("Early Alert Buffer (% above OB)", 0.1, 5.0, 1.5, step=0.1)
-    pivot_len = st.slider("SMC Pivot Strength (Swing Bars)", 3, 10, 5, step=1)
+    pivot_len = st.slider("SMC Pivot Strength (3 = LuxAlgo Internal OB)", 2, 10, 3, step=1)
     lookback_days = st.slider("OB Lookback (Trading Days)", 40, 150, 120, step=10)
     recent_touch_days = st.slider("Show Touches Within Last N Days", 1, 7, 3, step=1)
 
@@ -541,8 +534,8 @@ st.caption(f"Last updated: **{now_str}** • Sorted: **Newest Touch Date FIRST**
 
 if result_df.empty:
     st.info(
-        "Abhi koi stock is Bullish OB + RSI criteria se match nahi hua. "
-        "Sidebar me Buffer (%) ya RSI range thoda badha kar check karein."
+        "Abhi koi stock is Bullish OB criteria se match nahi hua. "
+        "Sidebar me Buffer (%) ya Touch Days thoda badha kar check karein."
     )
 else:
     touching_count = int((result_df["Status"] == "TOUCHING OB").sum())
