@@ -560,3 +560,16 @@ st.caption(
 if auto_refresh and not manual_refresh:
     time.sleep(refresh_mins * 60)
     st.rerun()
+    search_query = st.text_input(
+        "🔍 Search stock symbol",
+        placeholder="e.g. GODREJCP, SRF, ADANI, HDFC...",
+    ).strip().upper()
+
+    display_df = result_df
+    if search_query:
+        display_df = result_df[result_df["Symbol"].str.contains(search_query, na=False)]
+        if display_df.empty:
+            st.warning(f"'{search_query}' abhi is OB list me nahi mila.")
+
+    for _, row in display_df.iterrows():
+        render_stock_card(row)
