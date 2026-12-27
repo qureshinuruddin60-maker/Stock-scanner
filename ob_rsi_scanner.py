@@ -1,6 +1,6 @@
 """
-NSE Daily Order Block + RSI Live Scanner
-----------------------------------------
+NSE Daily Order Block + RSI Live Scanner (All Nifty 500 / Total Market 750)
+---------------------------------------------------------------------------
 Run locally:
     pip install streamlit yfinance pandas numpy
     streamlit run ob_rsi_scanner.py
@@ -9,7 +9,9 @@ Run locally:
 from __future__ import annotations
 
 import datetime as dt
+import io
 import time
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Dict, List, Optional, Tuple
 
@@ -19,10 +21,12 @@ import streamlit as st
 import streamlit.components.v1 as components
 import yfinance as yf
 
-# ---------------------------------------------------------------------------
-# Default liquid NSE stock universe (replace or expand via CSV upload)
-# ---------------------------------------------------------------------------
-DEFAULT_NSE_SYMBOLS: List[str] = [
+NSE_URLS = {
+    "Nifty 500 (~500 stocks - Recommended)": "https://archives.nseindia.com/content/indices/ind_nifty500list.csv",
+    "Nifty Total Market (~750 stocks)": "https://archives.nseindia.com/content/indices/ind_niftytotalmarket_list.csv",
+}
+
+FALLBACK_NSE_SYMBOLS: List[str] = [
     "RELIANCE", "TCS", "HDFCBANK", "ICICIBANK", "BHARTIARTL", "INFY", "SBIN",
     "LT", "ITC", "HINDUNILVR", "KOTAKBANK", "AXISBANK", "BAJFINANCE", "MARUTI",
     "SUNPHARMA", "TITAN", "HCLTECH", "NTPC", "ONGC", "ADANIENT", "ADANIPORTS",
@@ -41,11 +45,33 @@ DEFAULT_NSE_SYMBOLS: List[str] = [
 ]
 
 
-# ---------------------------------------------------------------------------
-# Technical Indicators & Order Block Logic
-# ---------------------------------------------------------------------------
+@st.cache_data(ttl=24 * 3600, show_spinner=False)
+def load_nse_universe(url: str) -> Tuple[List[str], str]:
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+        ),
+        "Accept": "text/csv,application/xhtml+xml,*/*",
+        "Referer": "https://www.nseindia.com/",
+    }
+    try:
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            text = resp.read().decode("utf-8", errors="ignore")
+        df = pd.read_csv(io.StringIO(text))
+        for col in df.columns:
+            if col.strip().lower() in ("symbol", "nsecode", "ticker"):
+                syms = df[col].dropna().astype(str).str.strip().str.upper()
+                clean = sorted(set(s for s in syms if s and s != "SYMBOL"))
+                if len(clean) >= 100:
+                    return clean, "live"
+    except Exception:
+        pass
+    return FALLBACK_NSE_SYMBOLS, "fallback"
+
+
 def calculate_rsi(close: pd.Series, period: int = 14) -> pd.Series:
-    """TradingView-compatible Wilder's RSI."""
     delta = close.diff()
     gain = delta.clip(lower=0.0)
     loss = (-delta).clip(lower=0.0)
@@ -59,7 +85,6 @@ def calculate_rsi(close: pd.Series, period: int = 14) -> pd.Series:
 
 
 def calculate_atr(df: pd.DataFrame, period: int = 14) -> pd.Series:
-    """Average True Range (Wilder's smoothing)."""
     high_low = df["High"] - df["Low"]
     high_prev_close = (df["High"] - df["Close"].shift(1)).abs()
     low_prev_close = (df["Low"] - df["Close"].shift(1)).abs()
@@ -69,8 +94,8 @@ def calculate_atr(df: pd.DataFrame, period: int = 14) -> pd.Series:
 
 def find_unmitigated_order_blocks(
     df: pd.DataFrame,
-    lookback_days: int = 90,
-    impulse_atr_mult: float = 1.5,
+    lookback_days: int = 120,
+    impulse_atr_mult: float = 1.4,
     include_bearish: bool = False,
 ) -> List[Dict]:
     if len(df) < 25:
@@ -97,14 +122,13 @@ def find_unmitigated_order_blocks(
         after_all = work.iloc[i + 3 :]
         ob_date = pd.to_datetime(work.loc[i, date_col]).strftime("%Y-%m-%d")
 
-        is_bearish_candle = c_close < c_open
-        if is_bearish_candle:
+        if c_close < c_open:
             max_high_3 = float(future_3["High"].max())
             impulse_move = max_high_3 - c_low
             broke_high = float(future_3["Close"].max()) > c_high
 
             if impulse_move >= impulse_atr_mult * atr and broke_high:
-                if len(after_all) > 0 and float(after_all["Close"].min()) >= c_low * 0.995:
+                if len(after_all) > 0 and float(after_all["Close"].min()) >= c_low * 0.99:
                     order_blocks.append(
                         {
                             "type": "Bullish OB",
@@ -114,23 +138,21 @@ def find_unmitigated_order_blocks(
                         }
                     )
 
-        if include_bearish:
-            is_bullish_candle = c_close > c_open
-            if is_bullish_candle:
-                min_low_3 = float(future_3["Low"].min())
-                impulse_drop = c_high - min_low_3
-                broke_low = float(future_3["Close"].min()) < c_low
+        if include_bearish and c_close > c_open:
+            min_low_3 = float(future_3["Low"].min())
+            impulse_drop = c_high - min_low_3
+            broke_low = float(future_3["Close"].min()) < c_low
 
-                if impulse_drop >= impulse_atr_mult * atr and broke_low:
-                    if len(after_all) > 0 and float(after_all["Close"].max()) <= c_high * 1.005:
-                        order_blocks.append(
-                            {
-                                "type": "Bearish OB",
-                                "ob_low": round(c_low, 2),
-                                "ob_high": round(c_high, 2),
-                                "ob_date": ob_date,
-                            }
-                        )
+            if impulse_drop >= impulse_atr_mult * atr and broke_low:
+                if len(after_all) > 0 and float(after_all["Close"].max()) <= c_high * 1.01:
+                    order_blocks.append(
+                        {
+                            "type": "Bearish OB",
+                            "ob_low": round(c_low, 2),
+                            "ob_high": round(c_high, 2),
+                            "ob_date": ob_date,
+                        }
+                    )
 
     return order_blocks
 
@@ -176,7 +198,7 @@ def get_market_cap_cr(symbol: str) -> Optional[float]:
     return None
 
 
-def fetch_market_caps_parallel(symbols: List[str], max_workers: int = 10) -> Dict[str, Optional[float]]:
+def fetch_market_caps_parallel(symbols: List[str], max_workers: int = 8) -> Dict[str, Optional[float]]:
     caps: Dict[str, Optional[float]] = {}
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
         future_map = {executor.submit(get_market_cap_cr, sym): sym for sym in symbols}
@@ -215,79 +237,102 @@ def run_scan(
     impulse_atr_mult: float,
     include_bearish: bool,
 ) -> pd.DataFrame:
-    mcap_map = fetch_market_caps_parallel(symbols)
-    eligible_symbols = [
-        s for s in symbols if (mcap_map.get(s) is not None and mcap_map[s] >= min_mcap_cr)
-    ]
-    if not eligible_symbols:
-        return pd.DataFrame()
+    chunk_size = 100
+    chunks = [symbols[i : i + chunk_size] for i in range(0, len(symbols), chunk_size)]
+    progress_bar = st.progress(0, text="Scanning Daily charts & Order Blocks...")
 
-    eligible_tickers = [f"{s}.NS" for s in eligible_symbols]
-    batch_df = yf.download(
-        tickers=eligible_tickers,
-        period="6mo",
-        interval="1d",
-        group_by="ticker",
-        auto_adjust=True,
-        progress=False,
-        threads=True,
-    )
+    candidates: List[Dict] = []
 
-    rows: List[Dict] = []
-    for sym in eligible_symbols:
-        ticker = f"{sym}.NS"
-        df = extract_symbol_df(batch_df, ticker, single=(len(eligible_tickers) == 1))
-        if df is None or len(df) < 30:
-            continue
+    for idx, chunk in enumerate(chunks):
+        tickers = [f"{s}.NS" for s in chunk]
+        try:
+            batch_df = yf.download(
+                tickers=tickers,
+                period="6mo",
+                interval="1d",
+                group_by="ticker",
+                auto_adjust=True,
+                progress=False,
+                threads=True,
+            )
+        except Exception:
+            batch_df = None
 
-        rsi_series = calculate_rsi(df["Close"], period=14)
-        current_rsi = float(rsi_series.iloc[-1])
-        if not (rsi_min <= current_rsi <= rsi_max):
-            continue
+        single = len(tickers) == 1
+        for sym in chunk:
+            df = extract_symbol_df(batch_df, f"{sym}.NS", single=single)
+            if df is None or len(df) < 30:
+                continue
 
-        ltp = float(df["Close"].iloc[-1])
-        obs = find_unmitigated_order_blocks(
-            df,
-            lookback_days=lookback_days,
-            impulse_atr_mult=impulse_atr_mult,
-            include_bearish=include_bearish,
-        )
+            rsi_series = calculate_rsi(df["Close"], period=14)
+            current_rsi = float(rsi_series.iloc[-1])
+            if not (rsi_min <= current_rsi <= rsi_max):
+                continue
 
-        best_match = None
-        for ob in reversed(obs):
-            prox = check_ob_proximity(ltp, ob, proximity_pct)
-            if prox is not None:
-                status, dist_pct = prox
-                if best_match is None or dist_pct < best_match["dist_pct"]:
-                    best_match = {
-                        "status": status,
-                        "dist_pct": dist_pct,
-                        **ob,
-                    }
-
-        if best_match is not None:
-            rows.append(
-                {
-                    "Symbol": sym,
-                    "Status": best_match["status"],
-                    "OB Type": best_match["type"],
-                    "LTP (₹)": round(ltp, 2),
-                    "OB Low (₹)": best_match["ob_low"],
-                    "OB High (₹)": best_match["ob_high"],
-                    "Distance (%)": best_match["dist_pct"],
-                    "RSI (14)": round(current_rsi, 2),
-                    "Market Cap (₹ Cr)": round(mcap_map[sym], 0),
-                    "OB Date": best_match["ob_date"],
-                    "TradingView": f"https://www.tradingview.com/chart/?symbol=NSE:{sym}",
-                }
+            ltp = float(df["Close"].iloc[-1])
+            obs = find_unmitigated_order_blocks(
+                df,
+                lookback_days=lookback_days,
+                impulse_atr_mult=impulse_atr_mult,
+                include_bearish=include_bearish,
             )
 
-    if not rows:
+            best_match = None
+            for ob in reversed(obs):
+                prox = check_ob_proximity(ltp, ob, proximity_pct)
+                if prox is not None:
+                    status, dist_pct = prox
+                    if best_match is None or dist_pct < best_match["dist_pct"]:
+                        best_match = {"status": status, "dist_pct": dist_pct, **ob}
+
+            if best_match is not None:
+                candidates.append(
+                    {
+                        "Symbol": sym,
+                        "Status": best_match["status"],
+                        "OB Type": best_match["type"],
+                        "LTP (₹)": round(ltp, 2),
+                        "OB Low (₹)": best_match["ob_low"],
+                        "OB High (₹)": best_match["ob_high"],
+                        "Distance (%)": best_match["dist_pct"],
+                        "RSI (14)": round(current_rsi, 2),
+                        "OB Date": best_match["ob_date"],
+                        "TradingView": f"https://www.tradingview.com/chart/?symbol=NSE:{sym}",
+                    }
+                )
+
+        progress_bar.progress(
+            (idx + 1) / max(len(chunks), 1),
+            text=f"Scanned {min((idx + 1) * chunk_size, len(symbols))}/{len(symbols)} stocks...",
+        )
+
+    if not candidates:
+        progress_bar.empty()
         return pd.DataFrame()
 
-    result = pd.DataFrame(rows)
-    result = result.sort_values(
-        by=["Distance (%)", "Market Cap (₹ Cr)"], ascending=[True, False]
+    progress_bar.progress(1.0, text=f"Checking Market Cap for {len(candidates)} matched stocks...")
+    matched_syms = [c["Symbol"] for c in candidates]
+    mcap_map = fetch_market_caps_parallel(matched_syms)
+    progress_bar.empty()
+
+    final_rows: List[Dict] = []
+    for c in candidates:
+        mcap = mcap_map.get(c["Symbol"])
+        if mcap is not None and mcap < min_mcap_cr:
+            continue
+        c["Market Cap (₹ Cr)"] = round(mcap, 0) if mcap is not None else np.nan
+        final_rows.append(c)
+
+    if not final_rows:
+        return pd.DataFrame()
+
+    result = pd.DataFrame(final_rows)
+    cols = [
+        "Symbol", "Status", "OB Type", "LTP (₹)", "OB Low (₹)", "OB High (₹)",
+        "Distance (%)", "RSI (14)", "Market Cap (₹ Cr)", "OB Date", "TradingView",
+    ]
+    result = result[cols].sort_values(
+        by=["Distance (%)", "Market Cap (₹ Cr)"], ascending=[True, False], na_position="last"
     ).reset_index(drop=True)
     return result
 
@@ -335,24 +380,30 @@ def parse_uploaded_symbols(uploaded_file) -> List[str]:
 
 
 st.set_page_config(
-    page_title="Daily OB + RSI Stock Scanner",
+    page_title="Daily OB + RSI Stock Scanner (All NSE)",
     page_icon="📈",
     layout="wide",
 )
 
 st.title("📈 Daily Order Block + RSI Stock Scanner (NSE)")
 st.caption(
-    "Filters stocks by Market Cap, Daily RSI (14), and proximity to Daily Order Blocks "
-    "so you get an early heads-up before price touches the zone."
+    "Scans Nifty 500 / Nifty Total Market (750 stocks) — ONLY Daily Bullish Order Blocks (Demand Zones), MCap ≥ ₹1,000 Cr, "
+    "Daily RSI (14), and stocks touching or approaching Daily Order Blocks."
 )
 
 if "seen_alerts" not in st.session_state:
     st.session_state.seen_alerts = set()
 
 with st.sidebar:
+    st.header("Stock Universe")
+    universe_choice = st.selectbox("Which stocks to scan?", list(NSE_URLS.keys()), index=0)
+    uploaded = st.file_uploader("Or upload custom CSV (Chartink / NSE)", type=["csv"])
+    custom_text = st.text_area("Extra symbols (comma-separated)", placeholder="e.g. TATAMOTORS, SUZLON, IREDA")
+
+    st.divider()
     st.header("Scanner Filters")
     min_mcap_cr = st.number_input("Min Market Cap (₹ Cr)", value=1000, min_value=100, step=100)
-    rsi_min, rsi_max = st.slider("Daily RSI (14) Range", 10.0, 90.0, (30.0, 50.0), step=1.0)
+    rsi_min, rsi_max = st.slider("Daily RSI (14) Range", 10.0, 90.0, (20.0, 50.0), step=1.0)
     proximity_pct = st.slider(
         "Early Alert Buffer (% from OB)",
         min_value=0.1,
@@ -361,41 +412,28 @@ with st.sidebar:
         step=0.1,
         help="Alerts when price is within this % distance before touching the Order Block.",
     )
-    lookback_days = st.slider("OB Lookback (Trading Days)", 20, 120, 90, step=5)
-    impulse_atr_mult = st.slider("OB Impulse Strength (× ATR)", 1.0, 3.0, 1.5, step=0.1)
-    include_bearish = st.checkbox("Include Bearish Order Blocks", value=False)
+    lookback_days = st.slider("OB Lookback (Trading Days)", 20, 120, 120, step=5)
+    impulse_atr_mult = st.slider("OB Impulse Strength (× ATR)", 0.8, 3.0, 1.4, step=0.1)
+    include_bearish = st.checkbox("Include Bearish Order Blocks (Optional)", value=False)
 
     st.divider()
     st.header("Auto-Refresh & Alert")
-    auto_refresh = st.checkbox("Enable Auto-Refresh", value=False)
-    refresh_mins = st.selectbox("Refresh Interval (minutes)", [1, 2, 5, 15], index=1)
+    auto_refresh = st.checkbox("Enable Auto-Refresh", value=True)
+    refresh_mins = st.selectbox("Refresh Interval (minutes)", [1, 2, 5, 15], index=3)
     sound_alert = st.checkbox("Play Sound on New Match", value=True)
 
-    st.divider()
-    st.header("Stock List")
-    uploaded = st.file_uploader(
-        "Upload CSV (NSE Nifty 500 / Chartink export)", type=["csv"]
-    )
-    custom_text = st.text_area(
-        "Or paste extra symbols (comma-separated)",
-        placeholder="e.g. TATAMOTORS, SUZLON, IREDA",
-    )
-
-symbols = list(DEFAULT_NSE_SYMBOLS)
+symbols, source_mode = load_nse_universe(NSE_URLS[universe_choice])
 if uploaded is not None:
     uploaded_syms = parse_uploaded_symbols(uploaded)
     if uploaded_syms:
         symbols = uploaded_syms
+        source_mode = "csv"
         st.sidebar.success(f"Loaded {len(uploaded_syms)} symbols from CSV.")
     else:
         st.sidebar.error("CSV must contain a 'Symbol' or 'NSECode' column.")
 
 if custom_text.strip():
-    extra = [
-        s.strip().upper().replace(".NS", "")
-        for s in custom_text.split(",")
-        if s.strip()
-    ]
+    extra = [s.strip().upper().replace(".NS", "") for s in custom_text.split(",") if s.strip()]
     symbols = sorted(set(symbols + extra))
 
 col_btn, col_info = st.columns([1, 4])
@@ -409,25 +447,30 @@ with col_info:
         f"**Alert Buffer:** ≤ {proximity_pct:.1f}%"
     )
 
-with st.spinner("Scanning Daily charts, RSI (14), Market Cap, and Order Blocks..."):
-    result_df = run_scan(
-        symbols=symbols,
-        min_mcap_cr=float(min_mcap_cr),
-        rsi_min=float(rsi_min),
-        rsi_max=float(rsi_max),
-        proximity_pct=float(proximity_pct),
-        lookback_days=int(lookback_days),
-        impulse_atr_mult=float(impulse_atr_mult),
-        include_bearish=bool(include_bearish),
+if source_mode == "fallback":
+    st.warning(
+        "NSE live list download temporarily blocked on cloud server—scanning built-in "
+        f"{len(symbols)} liquid stocks. You can upload Nifty 500 CSV from the sidebar anytime."
     )
+
+result_df = run_scan(
+    symbols=symbols,
+    min_mcap_cr=float(min_mcap_cr),
+    rsi_min=float(rsi_min),
+    rsi_max=float(rsi_max),
+    proximity_pct=float(proximity_pct),
+    lookback_days=int(lookback_days),
+    impulse_atr_mult=float(impulse_atr_mult),
+    include_bearish=bool(include_bearish),
+)
 
 now_str = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 st.caption(f"Last updated: **{now_str}**")
 
 if result_df.empty:
     st.info(
-        "Abhi koi stock is criteria (Market Cap + Daily RSI + OB Proximity) se match nahi hua. "
-        "Proximity Buffer (%) badha kar ya Auto-Refresh on karke dobara check karein."
+        "Abhi koi stock is criteria se match nahi hua. Sidebar me Early Alert Buffer (%) "
+        "ya RSI range thoda badha kar dobara check karein."
     )
 else:
     touching_count = int((result_df["Status"] == "TOUCHING OB").sum())
@@ -438,10 +481,7 @@ else:
     m2.metric("Touching OB Now", touching_count)
     m3.metric("Approaching OB (Early Alert)", approaching_count)
 
-    current_keys = {
-        f"{r['Symbol']}_{r['Status']}_{r['OB Date']}"
-        for _, r in result_df.iterrows()
-    }
+    current_keys = {f"{r['Symbol']}_{r['Status']}_{r['OB Date']}" for _, r in result_df.iterrows()}
     new_keys = current_keys - st.session_state.seen_alerts
     if new_keys:
         new_syms = sorted({k.split("_")[0] for k in new_keys})
@@ -455,9 +495,7 @@ else:
         use_container_width=True,
         hide_index=True,
         column_config={
-            "TradingView": st.column_config.LinkColumn(
-                "TradingView Chart", display_text="Open Chart ↗"
-            ),
+            "TradingView": st.column_config.LinkColumn("TradingView Chart", display_text="Open Chart ↗"),
             "Market Cap (₹ Cr)": st.column_config.NumberColumn(format="₹%.0f Cr"),
             "LTP (₹)": st.column_config.NumberColumn(format="₹%.2f"),
             "OB Low (₹)": st.column_config.NumberColumn(format="₹%.2f"),
@@ -468,9 +506,8 @@ else:
     )
 
 st.caption(
-    "⚠️ Note: Yahoo Finance data thoda delayed ho sakta hai aur 'exact 1–15 minute pehle' ki "
-    "bhavishyavani संभव nahi hoti—isliye yeh tool OB zone se **Distance (%)** buffer ke "
-    "hisab se pehle alert deta hai. Trade lene se pehle TradingView chart par khud confirm karein."
+    "⚠️ Note: Yahoo Finance data thoda delayed ho sakta hai. Trade lene se pehle "
+    "TradingView chart par khud confirm zaroor karein."
 )
 
 if auto_refresh and not manual_refresh:
