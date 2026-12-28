@@ -1,12 +1,11 @@
 """
-Fixed NSE Daily SMC Bullish Order Block Scanner
------------------------------------------------
-Fixes over the old scanner:
-  1. Loads ALL NSE equities (EQUITY_L.csv, ~2,000+ stocks) by default.
-  2. RSI filter is OFF by default (matches Capsule Academy Daily Vision).
-  3. Adds optional 'Above 200 EMA' filter (OFF by default).
-  4. Looser, accurate Daily Bullish OB detection (pivot=3, 180d lookback, up to 20% zone).
-  5. Instant live single-stock checker in the search box (works even if full scan is slow).
+STRICT FALLING-INTO-OB SCANNER (All NSE Equities)
+-------------------------------------------------
+Shows ONLY stocks that:
+  1. Were ABOVE the Bullish Order Block in the last 5-6 trading days (falling IN).
+  2. Physically TOUCH the OB zone on the latest Daily candle (Low <= OB High).
+  3. Have NOT bounced away yet (OB Low <= LTP <= OB High + 0.8% max).
+Zero 3-4% approaching stocks. Zero 3-4% bounced stocks.
 """
 
 from __future__ import annotations
@@ -64,12 +63,7 @@ def load_nse_universe(url: str) -> Tuple[List[str], str]:
         df = pd.read_csv(io.StringIO(text))
         df.columns = [str(c).strip().upper() for c in df.columns]
 
-        sym_col = None
-        for candidate in ("SYMBOL", "NSECODE", "TICKER"):
-            if candidate in df.columns:
-                sym_col = candidate
-                break
-
+        sym_col = next((c for c in ("SYMBOL", "NSECODE", "TICKER") if c in df.columns), None)
         if sym_col is not None:
             if "SERIES" in df.columns:
                 eq_only = df[df["SERIES"].astype(str).str.strip().str.upper() == "EQ"]
@@ -97,11 +91,11 @@ def calculate_rsi(close: pd.Series, period: int = 14) -> pd.Series:
 
 def find_smc_bullish_order_blocks(
     df: pd.DataFrame,
-    pivot_len: int = 3,
+    pivot_len: int = 5,
     lookback_days: int = 180,
-    max_ob_width_pct: float = 20.0,
+    max_ob_width_pct: float = 15.0,
 ) -> List[Dict]:
-    if len(df) < max(pivot_len * 2 + 5, 25):
+    if len(df) < max(pivot_len * 2 + 10, 40):
         return []
 
     work = df.tail(max(lookback_days + 40, 180)).copy().reset_index()
@@ -137,8 +131,8 @@ def find_smc_bullish_order_blocks(
         ob_idx = sh_idx + int(np.argmin(leg_lows))
 
         if opens[ob_idx] < closes[ob_idx]:
-            for k in range(ob_idx - 1, max(sh_idx - 1, ob_idx - 5), -1):
-                if closes[k] < opens[k] and lows[k] <= lows[ob_idx] * 1.02:
+            for k in range(ob_idx - 1, max(sh_idx - 1, ob_idx - 4), -1):
+                if closes[k] < opens[k] and lows[k] <= lows[ob_idx] * 1.015:
                     ob_idx = k
                     break
 
@@ -152,13 +146,13 @@ def find_smc_bullish_order_blocks(
         if ob_low <= 0 or ((ob_high - ob_low) / ob_low) * 100.0 > max_ob_width_pct:
             continue
 
-        if break_idx + 1 < n:
-            min_close_after = float(np.min(closes[break_idx + 1 :]))
-            if min_close_after < ob_low * 0.985:
+        # Must be unmitigated before the latest candle
+        if break_idx + 1 < n - 1:
+            if float(np.min(closes[break_idx + 1 : n - 1])) < ob_low:
                 continue
 
-        max_high_after = float(np.max(highs[break_idx:]))
-        if max_high_after < ob_high * 1.01:
+        # Strong breakout above OB (>= 3%)
+        if break_idx >= n - 1 or float(np.max(highs[break_idx : n - 1])) < ob_high * 1.03:
             continue
 
         ob_date = pd.to_datetime(work.loc[ob_idx, date_col]).strftime("%Y-%m-%d")
@@ -173,37 +167,40 @@ def find_smc_bullish_order_blocks(
     return order_blocks
 
 
-def check_latest_pullback_touch(
-    df: pd.DataFrame, ob: Dict, proximity_pct: float, recent_touch_days: int = 5
-) -> Optional[Dict]:
-    tail = df.tail(recent_touch_days + 2).copy().reset_index()
-    date_col = tail.columns[0]
+def check_falling_touch_only(df: pd.DataFrame, ob: Dict, max_bounce_pct: float = 0.8) -> Optional[Dict]:
+    """
+    Strictly rejects:
+      - stocks 3-4% above that haven't touched yet (Low <= OB High is mandatory)
+      - stocks that touched & bounced away (Close <= OB High + max_bounce_pct)
+      - stocks not falling from above (prior 5-day high must be >= OB High * 1.015)
+    """
+    if len(df) < 7:
+        return None
+
     ob_low = ob["ob_low"]
     ob_high = ob["ob_high"]
 
-    latest = tail.iloc[-1]
-    ltp = float(latest["Close"])
-    latest_low = float(latest["Low"])
-    latest_high = float(latest["High"])
-    latest_date = pd.to_datetime(latest[date_col]).strftime("%Y-%m-%d")
+    tail = df.tail(7).copy().reset_index()
+    date_col = tail.columns[0]
+    row = tail.iloc[-1]
 
-    if latest_low <= ob_high * 1.005 and latest_high >= ob_low * 0.995 and ltp >= ob_low * 0.985:
-        return {"status": "TOUCHING OB", "touch_date": latest_date, "dist_pct": 0.0}
+    c_low = float(row["Low"])
+    c_high = float(row["High"])
+    c_close = float(row["Close"])
+    c_date = pd.to_datetime(row[date_col]).strftime("%Y-%m-%d")
 
-    if ltp > ob_high:
-        dist_pct = ((ltp - ob_high) / ob_high) * 100.0
-        if dist_pct <= proximity_pct:
-            return {"status": "APPROACHING OB", "touch_date": latest_date, "dist_pct": round(dist_pct, 2)}
+    prior_high = float(tail["High"].iloc[:-1].max())
+    came_from_above = prior_high >= ob_high * 1.015
+    physically_touched = (c_low <= ob_high) and (c_high >= ob_low)
+    still_at_ob = (c_close >= ob_low) and (c_close <= ob_high * (1.0 + max_bounce_pct / 100.0))
 
-    for idx in range(len(tail) - 2, max(-1, len(tail) - 1 - recent_touch_days), -1):
-        row = tail.iloc[idx]
-        r_low = float(row["Low"])
-        r_high = float(row["High"])
-        if r_low <= ob_high * 1.005 and r_high >= ob_low * 0.995 and ltp >= ob_low * 0.985:
-            t_date = pd.to_datetime(row[date_col]).strftime("%Y-%m-%d")
-            dist = max(0.0, ((ltp - ob_high) / ob_high) * 100.0)
-            if dist <= max(proximity_pct, 3.5):
-                return {"status": "RECENT OB TOUCH", "touch_date": t_date, "dist_pct": round(dist, 2)}
+    if came_from_above and physically_touched and still_at_ob:
+        dist_pct = 0.0 if c_close <= ob_high else round(((c_close - ob_high) / ob_high) * 100.0, 2)
+        return {
+            "status": "TOUCHING OB NOW",
+            "touch_date": c_date,
+            "dist_pct": dist_pct,
+        }
 
     return None
 
@@ -263,16 +260,12 @@ def analyze_single_symbol(
     sym: str,
     df: pd.DataFrame,
     above_200ema: bool,
-    use_rsi: bool,
-    rsi_min: float,
-    rsi_max: float,
-    proximity_pct: float,
     pivot_len: int,
     lookback_days: int,
-    recent_touch_days: int,
-    ignore_touch_filter: bool = False,
+    max_bounce_pct: float,
+    show_rejected: bool = False,
 ) -> Optional[Dict]:
-    if df is None or len(df) < 25:
+    if df is None or len(df) < 40:
         return None
 
     close = df["Close"].astype(float)
@@ -283,35 +276,28 @@ def analyze_single_symbol(
         return None
 
     rsi_val = float(calculate_rsi(close, 14).iloc[-1])
-    if use_rsi and not (rsi_min <= rsi_val <= rsi_max):
-        return None
-
     obs = find_smc_bullish_order_blocks(df, pivot_len=pivot_len, lookback_days=lookback_days)
     if not obs:
         return None
 
     best_match = None
     for ob in reversed(obs):
-        touch = check_latest_pullback_touch(
-            df, ob, proximity_pct=proximity_pct, recent_touch_days=recent_touch_days
-        )
+        touch = check_falling_touch_only(df, ob, max_bounce_pct=max_bounce_pct)
         if touch is not None:
-            score = (touch["touch_date"], -touch["dist_pct"])
-            if best_match is None or score > best_match["_score"]:
-                best_match = {"_score": score, **touch, **ob}
+            best_match = {**touch, **ob}
+            break
 
-    if best_match is None and ignore_touch_filter:
+    if best_match is None:
+        if not show_rejected:
+            return None
         ob = obs[-1]
         dist = ((ltp - ob["ob_high"]) / ob["ob_high"]) * 100.0 if ob["ob_high"] > 0 else 0.0
         best_match = {
-            "status": "NEAREST OB",
+            "status": "NOT TOUCHING / BOUNCED",
             "touch_date": ob["ob_date"],
             "dist_pct": round(dist, 2),
             **ob,
         }
-
-    if best_match is None:
-        return None
 
     return {
         "Symbol": sym,
@@ -322,28 +308,15 @@ def analyze_single_symbol(
         "OB High": best_match["ob_high"],
         "Distance": best_match["dist_pct"],
         "RSI": round(rsi_val, 1),
-        "EMA200": round(ema200, 2) if pd.notna(ema200) else None,
         "OB Formed": best_match["ob_date"],
         "TradingView": f"https://www.tradingview.com/chart/?symbol=NSE:{sym}",
     }
 
 
-def check_live_symbol(
-    sym: str,
-    pivot_len: int,
-    lookback_days: int,
-    proximity_pct: float,
-    recent_touch_days: int,
-) -> Optional[Dict]:
+def check_live_symbol(sym: str, pivot_len: int, lookback_days: int, max_bounce_pct: float) -> Optional[Dict]:
     sym = sym.strip().upper().replace(".NS", "")
     try:
-        df = yf.download(
-            tickers=f"{sym}.NS",
-            period="1y",
-            interval="1d",
-            auto_adjust=True,
-            progress=False,
-        )
+        df = yf.download(tickers=f"{sym}.NS", period="1y", interval="1d", auto_adjust=True, progress=False)
         df = extract_symbol_df(df, f"{sym}.NS")
         if df is None:
             return None
@@ -351,14 +324,10 @@ def check_live_symbol(
             sym=sym,
             df=df,
             above_200ema=False,
-            use_rsi=False,
-            rsi_min=0,
-            rsi_max=100,
-            proximity_pct=proximity_pct,
             pivot_len=pivot_len,
             lookback_days=lookback_days,
-            recent_touch_days=recent_touch_days,
-            ignore_touch_filter=True,
+            max_bounce_pct=max_bounce_pct,
+            show_rejected=True,
         )
         if res is not None:
             mcap = get_market_cap_cr(sym)
@@ -373,18 +342,14 @@ def run_full_scan(
     symbols: Tuple[str, ...],
     min_mcap_cr: float,
     above_200ema: bool,
-    use_rsi: bool,
-    rsi_min: float,
-    rsi_max: float,
-    proximity_pct: float,
     pivot_len: int,
     lookback_days: int,
-    recent_touch_days: int,
+    max_bounce_pct: float,
 ) -> pd.DataFrame:
     chunk_size = 80
     sym_list = list(symbols)
     chunks = [sym_list[i : i + chunk_size] for i in range(0, len(sym_list), chunk_size)]
-    progress = st.progress(0, text=f"Scanning {len(sym_list)} NSE stocks...")
+    progress = st.progress(0, text=f"Scanning {len(sym_list)} NSE stocks (Falling Into OB ONLY)...")
 
     candidates: List[Dict] = []
     for idx, chunk in enumerate(chunks):
@@ -408,14 +373,10 @@ def run_full_scan(
                 sym=sym,
                 df=df,
                 above_200ema=above_200ema,
-                use_rsi=use_rsi,
-                rsi_min=rsi_min,
-                rsi_max=rsi_max,
-                proximity_pct=proximity_pct,
                 pivot_len=pivot_len,
                 lookback_days=lookback_days,
-                recent_touch_days=recent_touch_days,
-                ignore_touch_filter=False,
+                max_bounce_pct=max_bounce_pct,
+                show_rejected=False,
             )
             if row is not None:
                 candidates.append(row)
@@ -429,7 +390,7 @@ def run_full_scan(
         progress.empty()
         return pd.DataFrame()
 
-    progress.progress(1.0, text=f"Checking Market Cap for {len(candidates)} matched stocks...")
+    progress.progress(1.0, text=f"Checking Market Cap for {len(candidates)} live OB-touch stocks...")
     mcap_map = fetch_market_caps_parallel([c["Symbol"] for c in candidates])
     progress.empty()
 
@@ -446,27 +407,20 @@ def run_full_scan(
 
     result = pd.DataFrame(final_rows)
     return result.sort_values(
-        by=["Touch Date", "Distance", "MCap"],
-        ascending=[False, True, False],
+        by=["Distance", "MCap"],
+        ascending=[True, False],
         na_position="last",
     ).reset_index(drop=True)
 
 
 def render_card(row: Dict) -> None:
     status = row["Status"]
-    if status == "TOUCHING OB":
-        bg, fg = "#DCFCE7", "#166534"
-    elif status == "APPROACHING OB":
-        bg, fg = "#FEF3C7", "#92400E"
-    elif status == "RECENT OB TOUCH":
-        bg, fg = "#EDE9FE", "#5B21B6"
-    else:
-        bg, fg = "#F3F4F6", "#374151"
+    bg, fg = ("#DCFCE7", "#166534") if status == "TOUCHING OB NOW" else ("#FEE2E2", "#991B1B")
 
     mcap_val = row.get("MCap")
     mcap_text = f"₹{int(mcap_val):,} Cr" if mcap_val is not None and pd.notna(mcap_val) else "N/A"
     dist_val = row["Distance"]
-    dist_text = "Inside OB" if dist_val == 0 else f"{dist_val:+.2f}%"
+    dist_text = "Inside OB" if dist_val == 0 else f"{dist_val:+.2f}% from OB High"
 
     st.markdown(
         f"""
@@ -501,8 +455,9 @@ def render_card(row: Dict) -> None:
     )
 
 
-st.set_page_config(page_title="Daily Bullish OB Scanner (All NSE)", page_icon="📈", layout="wide")
-st.title("📈 Daily Bullish OB Scanner (All NSE)")
+st.set_page_config(page_title="Falling-Into-OB Scanner (Strict)", page_icon="🎯", layout="wide")
+st.title("🎯 Falling-Into-OB Scanner (Strict)")
+st.caption("Only stocks falling DOWN into a Daily Bullish OB right now — ZERO 3–4% above, ZERO bounced away.")
 
 with st.sidebar:
     st.header("Stock Universe")
@@ -510,15 +465,12 @@ with st.sidebar:
     custom_text = st.text_area("Extra NSE symbols (comma-separated)", placeholder="e.g. SHRINGARMS, KARAMTARA, FERMENTA")
 
     st.divider()
-    st.header("Filters")
+    st.header("Strict Touch Rules")
     min_mcap_cr = st.number_input("Min Market Cap (₹ Cr)", value=1000, min_value=0, step=100)
+    max_bounce_pct = st.slider("Max Allowed Above OB High (%)", 0.0, 1.5, 0.8, step=0.1)
     above_200ema = st.checkbox("Above 200 EMA", value=False)
-    use_rsi = st.checkbox("Use RSI Filter", value=False)
-    rsi_min, rsi_max = st.slider("Daily RSI (14) Range", 10.0, 90.0, (20.0, 60.0), step=1.0)
-    proximity_pct = st.slider("Early Alert Buffer (% above OB)", 0.5, 8.0, 3.0, step=0.5)
-    pivot_len = st.slider("Pivot Strength (Swing Bars)", 2, 8, 3, step=1)
+    pivot_len = st.slider("Pivot Strength (Swing Bars)", 3, 10, 5, step=1)
     lookback_days = st.slider("OB Lookback (Days)", 60, 220, 180, step=20)
-    recent_touch_days = st.slider("Show Touches Within Last N Days", 1, 10, 5, step=1)
 
 symbols, source_mode = load_nse_universe(NSE_URLS[universe_name])
 if custom_text.strip():
@@ -526,14 +478,11 @@ if custom_text.strip():
     symbols = sorted(set(symbols + extra))
 
 if source_mode == "fallback":
-    st.warning(
-        f"NSE live CSV temporarily blocked—scanning built-in {len(symbols)} stocks "
-        "(includes SHRINGARMS, KARAMTARA, FERMENTA)."
-    )
+    st.warning(f"NSE live CSV blocked—scanning built-in {len(symbols)} stocks.")
 
 col_s1, col_s2 = st.columns([3, 1])
 with col_s1:
-    search_query = st.text_input("🔍 Search symbol (or type any NSE stock for instant live OB check)", placeholder="e.g. SHRINGARMS, KARAMTARA, FERMENTA")
+    search_query = st.text_input("🔍 Search symbol (or instant check)", placeholder="e.g. SHRINGARMS, HDFC, NTPC")
 with col_s2:
     st.write("")
     st.write("")
@@ -541,17 +490,11 @@ with col_s2:
 
 if instant_check and search_query.strip():
     with st.spinner(f"Checking {search_query.strip().upper()} live..."):
-        live_res = check_live_symbol(
-            search_query,
-            pivot_len=pivot_len,
-            lookback_days=lookback_days,
-            proximity_pct=proximity_pct,
-            recent_touch_days=recent_touch_days,
-        )
+        live_res = check_live_symbol(search_query, pivot_len=pivot_len, lookback_days=lookback_days, max_bounce_pct=max_bounce_pct)
     if live_res:
         render_card(live_res)
     else:
-        st.warning(f"{search_query.strip().upper()} ka koi valid Daily Bullish OB nahi mila ya symbol galat hai.")
+        st.warning(f"{search_query.strip().upper()} ka koi valid Daily Bullish OB nahi mila.")
 
 col_b1, col_b2 = st.columns([1, 4])
 with col_b1:
@@ -560,20 +503,16 @@ with col_b1:
 with col_b2:
     st.caption(
         f"Scanning **{len(symbols)}** NSE stocks • **MCap ≥ ₹{min_mcap_cr:,} Cr** • "
-        f"**RSI Filter:** {'ON' if use_rsi else 'OFF'} • **Above 200 EMA:** {'ON' if above_200ema else 'OFF'}"
+        f"**Max Above OB:** +{max_bounce_pct:.1f}% • **Pivot:** {pivot_len}"
     )
 
 result_df = run_full_scan(
     symbols=tuple(symbols),
     min_mcap_cr=float(min_mcap_cr),
     above_200ema=above_200ema,
-    use_rsi=use_rsi,
-    rsi_min=float(rsi_min),
-    rsi_max=float(rsi_max),
-    proximity_pct=float(proximity_pct),
     pivot_len=int(pivot_len),
     lookback_days=int(lookback_days),
-    recent_touch_days=int(recent_touch_days),
+    max_bounce_pct=float(max_bounce_pct),
 )
 
 if search_query.strip() and not result_df.empty:
@@ -581,10 +520,10 @@ if search_query.strip() and not result_df.empty:
 else:
     filtered = result_df
 
-st.caption(f"Last updated: **{dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}** • Matches: **{len(filtered)}**")
+st.caption(f"Last updated: **{dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}** • Exact Live OB Matches: **{len(filtered)}**")
 
 if filtered.empty:
-    st.info("Abhi list mein koi match nahi hai. Upar symbol likhkar **⚡ Live Check** dabayein ya sidebar mein Buffer (%) badhayein.")
+    st.info("Abhi koi stock upar se girkar exact OB zone ke andar ya 0.8% ke kareeb nahi hai.")
 else:
     for _, r in filtered.iterrows():
         render_card(r.to_dict())
