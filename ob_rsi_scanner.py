@@ -1,11 +1,15 @@
 """
-TOP 15 QUALITY DAILY OB SCANNER (All NSE Equities)
---------------------------------------------------
-- Scans ALL NSE Equities behind the scenes (~2,000+ stocks)
-- Filters out weak/noisy OBs (requires >= 6% prior breakout impulse)
-- Ranks matches by Quality Score (Breakout Strength + Volume Ratio + OB Tightness)
-- Displays ONLY the Top 15 (configurable 5–30) highest-quality live OB touches
-- Auto-refreshes every 15 minutes
+ALL NON-PENNY DAILY OB SCANNER (All NSE Equities)
+-------------------------------------------------
+- Scans ALL NSE Equities dynamically from EQUITY_L.csv (~2,000+ stocks)
+- Hard blocks penny stocks by default (LTP >= ₹50 AND Market Cap >= ₹1,000 Cr)
+- NO Top-20 cap — shows EVERY valid non-penny stock touching a Bullish OB
+- Balanced real-touch logic:
+    * pivot_len = 4, min_impulse = 3.5%, max OB width = 15%
+    * Must come DOWN from above OB (prior 10-day high >= OB High * 1.015)
+    * Latest candle touches OB & stays within +1.5% of OB High (no 3-4% runners)
+- Sorted by Quality Score (strongest setups on top)
+- Auto-refreshes every 15 minutes with fresh live data
 """
 
 from __future__ import annotations
@@ -85,14 +89,14 @@ def calculate_rsi(close: pd.Series, period: int = 14) -> pd.Series:
     return rsi.fillna(100.0).where(avg_loss != 0, 100.0)
 
 
-def find_strong_bullish_obs(
+def find_bullish_obs(
     df: pd.DataFrame,
-    pivot_len: int = 5,
+    pivot_len: int = 4,
     lookback_days: int = 180,
-    min_impulse_pct: float = 6.0,
-    max_ob_width_pct: float = 12.0,
+    min_impulse_pct: float = 3.5,
+    max_ob_width_pct: float = 15.0,
 ) -> List[Dict]:
-    if len(df) < max(pivot_len * 2 + 10, 40):
+    if len(df) < max(pivot_len * 2 + 8, 30):
         return []
 
     work = df.tail(max(lookback_days + 40, 180)).copy().reset_index()
@@ -129,7 +133,7 @@ def find_strong_bullish_obs(
 
         if opens[ob_idx] < closes[ob_idx]:
             for k in range(ob_idx - 1, max(sh_idx - 1, ob_idx - 4), -1):
-                if closes[k] < opens[k] and lows[k] <= lows[ob_idx] * 1.015:
+                if closes[k] < opens[k] and lows[k] <= lows[ob_idx] * 1.02:
                     ob_idx = k
                     break
 
@@ -144,7 +148,7 @@ def find_strong_bullish_obs(
             continue
 
         if break_idx + 1 < n - 1:
-            if float(np.min(closes[break_idx + 1 : n - 1])) < ob_low:
+            if float(np.min(closes[break_idx + 1 : n - 1])) < ob_low * 0.985:
                 continue
 
         if break_idx >= n - 1:
@@ -167,14 +171,14 @@ def find_strong_bullish_obs(
     return order_blocks
 
 
-def check_quality_touch(df: pd.DataFrame, ob: Dict, max_bounce_pct: float = 0.5) -> Optional[Dict]:
-    if len(df) < 21:
+def check_balanced_touch(df: pd.DataFrame, ob: Dict, max_above_pct: float = 1.5) -> Optional[Dict]:
+    if len(df) < 12:
         return None
 
     ob_low = ob["ob_low"]
     ob_high = ob["ob_high"]
 
-    tail = df.tail(7).copy().reset_index()
+    tail = df.tail(11).copy().reset_index()
     date_col = tail.columns[0]
     row = tail.iloc[-1]
 
@@ -184,25 +188,25 @@ def check_quality_touch(df: pd.DataFrame, ob: Dict, max_bounce_pct: float = 0.5)
     c_date = pd.to_datetime(row[date_col]).strftime("%Y-%m-%d")
 
     prior_high = float(tail["High"].iloc[:-1].max())
-    came_from_above = prior_high >= ob_high * 1.02
-    physically_touched = (c_low <= ob_high) and (c_high >= ob_low)
-    still_at_ob = (c_close >= ob_low) and (c_close <= ob_high * (1.0 + max_bounce_pct / 100.0))
+    came_from_above = prior_high >= ob_high * 1.015
+    touched_ob = (c_low <= ob_high * 1.003) and (c_high >= ob_low * 0.99)
+    still_near_ob = (c_close >= ob_low * 0.99) and (c_close <= ob_high * (1.0 + max_above_pct / 100.0))
 
-    if not (came_from_above and physically_touched and still_at_ob):
+    if not (came_from_above and touched_ob and still_near_ob):
         return None
 
     dist_pct = 0.0 if c_close <= ob_high else ((c_close - ob_high) / ob_high) * 100.0
 
     vol_ratio = 1.0
-    if "Volume" in df.columns:
+    if "Volume" in df.columns and len(df) >= 21:
         avg_vol = float(df["Volume"].iloc[-21:-1].mean())
         curr_vol = float(df["Volume"].iloc[-1])
         if avg_vol > 0:
             vol_ratio = curr_vol / avg_vol
 
-    impulse_score = min(ob["impulse_pct"], 25.0) / 25.0 * 50.0
-    vol_score = min(vol_ratio, 2.5) / 2.5 * 30.0
-    tight_score = max(0.0, (1.0 - dist_pct / max(max_bounce_pct, 0.5))) * 20.0
+    impulse_score = min(ob["impulse_pct"], 25.0) / 25.0 * 45.0
+    vol_score = min(vol_ratio, 2.5) / 2.5 * 25.0
+    tight_score = max(0.0, (1.0 - dist_pct / max(max_above_pct, 0.5))) * 30.0
     score = round(impulse_score + vol_score + tight_score, 1)
 
     tag = "SPV" if vol_ratio >= 1.2 else "PV"
@@ -210,7 +214,6 @@ def check_quality_touch(df: pd.DataFrame, ob: Dict, max_bounce_pct: float = 0.5)
         "status": "TOUCHING OB NOW",
         "touch_date": c_date,
         "dist_pct": round(dist_pct, 2),
-        "vol_ratio": round(vol_ratio, 2),
         "score": score,
         "tag": tag,
     }
@@ -270,23 +273,28 @@ def extract_symbol_df(batch_df: pd.DataFrame, ticker: str) -> Optional[pd.DataFr
 def analyze_symbol(
     sym: str,
     df: pd.DataFrame,
+    min_price: float,
     above_200ema: bool,
     pivot_len: int,
     lookback_days: int,
     min_impulse_pct: float,
-    max_bounce_pct: float,
+    max_above_pct: float,
 ) -> Optional[Dict]:
-    if df is None or len(df) < 40:
+    if df is None or len(df) < 30:
         return None
 
     close = df["Close"].astype(float)
     ltp = float(close.iloc[-1])
+
+    if ltp < min_price:
+        return None
+
     ema200 = float(close.ewm(span=200, adjust=False).mean().iloc[-1]) if len(close) >= 50 else np.nan
     if above_200ema and pd.notna(ema200) and ltp < ema200:
         return None
 
     rsi_val = float(calculate_rsi(close, 14).iloc[-1])
-    obs = find_strong_bullish_obs(
+    obs = find_bullish_obs(
         df, pivot_len=pivot_len, lookback_days=lookback_days, min_impulse_pct=min_impulse_pct
     )
     if not obs:
@@ -294,7 +302,7 @@ def analyze_symbol(
 
     best_match = None
     for ob in reversed(obs):
-        touch = check_quality_touch(df, ob, max_bounce_pct=max_bounce_pct)
+        touch = check_balanced_touch(df, ob, max_above_pct=max_above_pct)
         if touch is not None:
             if best_match is None or touch["score"] > best_match["score"]:
                 best_match = {**touch, **ob}
@@ -320,18 +328,18 @@ def analyze_symbol(
 @st.cache_data(ttl=15 * 60, show_spinner=False)
 def run_full_scan(
     symbols: Tuple[str, ...],
+    min_price: float,
     min_mcap_cr: float,
     above_200ema: bool,
     pivot_len: int,
     lookback_days: int,
     min_impulse_pct: float,
-    max_bounce_pct: float,
-    top_n: int,
+    max_above_pct: float,
 ) -> pd.DataFrame:
     chunk_size = 80
     sym_list = list(symbols)
     chunks = [sym_list[i : i + chunk_size] for i in range(0, len(sym_list), chunk_size)]
-    progress = st.progress(0, text=f"Scanning {len(sym_list)} NSE stocks for Top {top_n} OB setups...")
+    progress = st.progress(0, text=f"Scanning all {len(sym_list)} NSE stocks (No Penny Stocks)...")
 
     candidates: List[Dict] = []
     for idx, chunk in enumerate(chunks):
@@ -354,11 +362,12 @@ def run_full_scan(
             row = analyze_symbol(
                 sym=sym,
                 df=df,
+                min_price=min_price,
                 above_200ema=above_200ema,
                 pivot_len=pivot_len,
                 lookback_days=lookback_days,
                 min_impulse_pct=min_impulse_pct,
-                max_bounce_pct=max_bounce_pct,
+                max_above_pct=max_above_pct,
             )
             if row is not None:
                 candidates.append(row)
@@ -372,9 +381,7 @@ def run_full_scan(
         progress.empty()
         return pd.DataFrame()
 
-    candidates = sorted(candidates, key=lambda x: x["Score"], reverse=True)[:40]
-
-    progress.progress(1.0, text=f"Filtering Market Cap for top {len(candidates)} setups...")
+    progress.progress(1.0, text=f"Checking Market Cap for ALL {len(candidates)} matched OB stocks...")
     mcap_map = fetch_market_caps_parallel([c["Symbol"] for c in candidates])
     progress.empty()
 
@@ -390,11 +397,11 @@ def run_full_scan(
         return pd.DataFrame()
 
     result = pd.DataFrame(final_rows)
-    return (
-        result.sort_values(by=["Score", "MCap"], ascending=[False, False], na_position="last")
-        .head(top_n)
-        .reset_index(drop=True)
-    )
+    return result.sort_values(
+        by=["Score", "MCap"],
+        ascending=[False, False],
+        na_position="last",
+    ).reset_index(drop=True)
 
 
 def render_card(row: Dict) -> None:
@@ -437,19 +444,22 @@ def render_card(row: Dict) -> None:
     )
 
 
-st.set_page_config(page_title="Top 15 Quality OB Scanner", page_icon="🎯", layout="wide")
-st.title("🎯 Top 15 Quality OB Scanner (All NSE)")
-st.caption("Scans all NSE stocks behind the scenes • Shows ONLY the top strongest live OB touches.")
+st.set_page_config(page_title="All Non-Penny OB Scanner (NSE)", page_icon="🎯", layout="wide")
+st.title("🎯 All Non-Penny Daily OB Scanner (NSE)")
+st.caption("Scans ALL ~2,000+ NSE stocks • No penny stocks (LTP ≥ ₹50 & MCap ≥ ₹1,000 Cr) • Shows ALL matches • Auto-refresh every 15 min.")
 
 with st.sidebar:
-    st.header("Quality Controls")
+    st.header("Stock Universe")
     universe_name = st.selectbox("Select NSE List", list(NSE_URLS.keys()), index=0)
-    top_n = st.slider("Max Stocks to Show (Important Only)", 5, 30, 15, step=5)
+
+    st.divider()
+    st.header("No-Penny & OB Filters")
+    min_price = st.number_input("Min Share Price (₹) — No Penny", value=50, min_value=10, step=10)
     min_mcap_cr = st.number_input("Min Market Cap (₹ Cr)", value=1000, min_value=0, step=100)
-    min_impulse_pct = st.slider("Min Breakout Above OB (%)", 3.0, 15.0, 6.0, step=1.0)
-    max_bounce_pct = st.slider("Max Allowed Above OB High (%)", 0.0, 1.5, 0.5, step=0.1)
+    min_impulse_pct = st.slider("Min Breakout Above OB (%)", 2.0, 12.0, 3.5, step=0.5)
+    max_above_pct = st.slider("Max Allowed Above OB High (%)", 0.0, 2.5, 1.5, step=0.1)
     above_200ema = st.checkbox("Above 200 EMA", value=False)
-    pivot_len = st.slider("Pivot Strength (Swing Bars)", 3, 10, 5, step=1)
+    pivot_len = st.slider("Pivot Strength", 3, 8, 4, step=1)
     lookback_days = st.slider("OB Lookback (Days)", 60, 220, 180, step=20)
 
     st.divider()
@@ -467,17 +477,17 @@ with col_b1:
     if manual_refresh:
         run_full_scan.clear()
 with col_b2:
-    search_query = st.text_input("🔍 Filter results", placeholder="Search symbol...")
+    search_query = st.text_input("🔍 Search symbol", placeholder="Search symbol...")
 
 result_df = run_full_scan(
     symbols=tuple(symbols),
+    min_price=float(min_price),
     min_mcap_cr=float(min_mcap_cr),
     above_200ema=above_200ema,
     pivot_len=int(pivot_len),
     lookback_days=int(lookback_days),
     min_impulse_pct=float(min_impulse_pct),
-    max_bounce_pct=float(max_bounce_pct),
-    top_n=int(top_n),
+    max_above_pct=float(max_above_pct),
 )
 
 filtered = (
@@ -488,11 +498,11 @@ filtered = (
 
 st.caption(
     f"Last updated: **{dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}** • "
-    f"Showing Top **{len(filtered)}** Quality OB Setups (from {len(symbols)} NSE stocks)"
+    f"Total Matches: **{len(filtered)}** (from {len(symbols)} NSE stocks, LTP ≥ ₹{min_price}, MCap ≥ ₹{min_mcap_cr:,} Cr)"
 )
 
 if filtered.empty:
-    st.info("Abhi koi high-quality stock OB zone ko touch nahi kar raha.")
+    st.info("Abhi koi non-penny stock is OB touch range mein nahi mila.")
 else:
     for _, r in filtered.iterrows():
         render_card(r.to_dict())
